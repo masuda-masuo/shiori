@@ -2,7 +2,7 @@
 # idle_in_transaction_session_timeout が zombie セッションを自動破棄することを
 # 検証する。セッションレベルで timeout を 10 秒に設定し、advisory lock を握った
 # まま idle になったトランザクションが強制終了されることを確認する。
-# 環境変数 DATABASE_URL が必要（例: postgresql://shiori:shiori@localhost:5432/shiori）。
+# 環境変数 DATABASE_URL が必要（例: postgresql://shiori:shiori@localhost:5433/shiori）。
 set -euo pipefail
 
 DB="${DATABASE_URL:?DATABASE_URL が未設定}"

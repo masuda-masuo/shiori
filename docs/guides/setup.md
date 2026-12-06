@@ -662,7 +662,7 @@ claude mcp add --transport http shiori http://localhost:8765/mcp
 
 ```bash
 pip install -e .
-DATABASE_URL=postgresql://shiori:shiori@localhost:5432/shiori \
+DATABASE_URL=postgresql://shiori:shiori@localhost:5433/shiori \
   python -m shiori serve --transport stdio
 ```
 
