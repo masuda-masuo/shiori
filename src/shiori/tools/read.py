@@ -4,6 +4,7 @@ import os
 from typing import Any
 
 import httpx
+from mcp.server.mcpserver import Context
 
 from ..github_auth import build_token_provider
 from ..github_sync import (
@@ -16,7 +17,7 @@ from ..github_sync import (
     _is_bot,
 )
 from ..pipeline import _ensure_phase1, settings
-from .common import _github_client, _resolve_repo
+from .common import _github_client, _record_reads, _resolve_repo
 from .registry import mcp
 
 _LARGE_FILE_THRESHOLD = 500
@@ -28,6 +29,7 @@ def read_file(
     start_line: int | None = None,
     end_line: int | None = None,
     repo: str | None = None,
+    ctx: Context | None = None,
 ) -> dict[str, Any]:
     """Read full file (or range) from clone (not index).
     Data sources: clone on disk (_ensure_phase1 refreshes it before reading;
@@ -67,6 +69,7 @@ def read_file(
     if getattr(outcome, "status", None) == "failed":
         result["stale"] = True
         result["refresh_error"] = outcome.error
+    _record_reads(ctx, [("shiori_read_file", target, None, path)])
     return result
 
 
@@ -242,6 +245,7 @@ def read_issue(
     numbers: list[int] | None = None,
     issue_number: int | None = None,
     issue_no: int | None = None,
+    ctx: Context | None = None,
 ) -> dict[str, Any] | list[dict[str, Any]]:
     """Fetch full issue/PR thread chronologically (body + comments + review).
     Data sources: GitHub API (live); no clone/index read. Does not call _ensure_phase1.
@@ -273,10 +277,20 @@ def read_issue(
                     "status": "error",
                     "error": str(e),
                 })
+        _record_reads(
+            ctx,
+            [
+                ("shiori_read_issue", target, result["number"], None)
+                for result in results
+                if result.get("status") == "ok"
+            ],
+        )
         return results
     if number is None:
         raise ValueError("specify number or numbers")
-    return _read_issue_single(target, number, exclude_noise_bots)
+    result = _read_issue_single(target, number, exclude_noise_bots)
+    _record_reads(ctx, [("shiori_read_issue", target, number, None)])
+    return result
 
 
 @mcp.tool(name="shiori_read_pr_file")
@@ -286,6 +300,7 @@ def read_pr_file(
     start_line: int | None = None,
     end_line: int | None = None,
     repo: str | None = None,
+    ctx: Context | None = None,
 ) -> dict[str, Any]:
     """Read PR head file content (or range).
     Data sources: own git fetch of the PR head ref against the clone; not _ensure_phase1."""
@@ -335,6 +350,7 @@ def read_pr_file(
         }
         if hints:
             result["hints"] = hints
+        _record_reads(ctx, [("shiori_read_pr_file", target, number, path)])
         return result
     finally:
         if tmp_ref:

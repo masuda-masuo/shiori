@@ -284,6 +284,22 @@ def _decision_comment_chunk_ids(
     }
 
 
+_SEARCH_LOG_INSERT_SQL = """
+    INSERT INTO search_log (query, search_type, caller, top_k, filters, results,
+                            format_version, original_result_count, removed_result_count)
+    VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, 2, %s, 0)
+"""
+
+# MCP-only shape: the extra columns are omitted entirely for non-MCP rows so
+# that their INSERT parameters stay exactly as before (NULL by omission).
+_SEARCH_LOG_INSERT_SESSION_SQL = """
+    INSERT INTO search_log (query, search_type, caller, top_k, filters, results,
+                            format_version, original_result_count, removed_result_count,
+                            protocol_version, client_name, client_version, session_key)
+    VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, 2, %s, 0, %s, %s, %s, %s)
+"""
+
+
 def _log_search(
     settings: Settings,
     conn: psycopg.Connection,
@@ -293,9 +309,15 @@ def _log_search(
     top_k: int,
     results: list[dict],
     caller: str | None = None,
+    protocol_version: str | None = None,
+    client_name: str | None = None,
+    client_version: str | None = None,
+    session_key: str | None = None,
 ) -> None:
     """Record search execution to search_log table if logging is enabled (issue #445).
 
+    ``protocol_version`` / ``client_name`` / ``client_version`` / ``session_key``
+    are the MCP client metadata (issue #475); they stay NULL for non-MCP callers.
     Logging failures are caught, logged as warnings, and rolled back so that a
     failed log write never interrupts search result delivery or breaks the
     database connection context. Retention pruning is intentionally handled out
@@ -309,6 +331,20 @@ def _log_search(
         filters_json = json.dumps(filters) if filters else None
         results_json = json.dumps(results)
 
+        session_fields = (protocol_version, client_name, client_version, session_key)
+        if any(field is not None for field in session_fields):
+            sql_text = _SEARCH_LOG_INSERT_SESSION_SQL
+            params = (
+                query, search_type, caller_val, top_k, filters_json,
+                results_json, len(results), *session_fields,
+            )
+        else:
+            sql_text = _SEARCH_LOG_INSERT_SQL
+            params = (
+                query, search_type, caller_val, top_k, filters_json,
+                results_json, len(results),
+            )
+
         if hasattr(conn, "transaction") and callable(getattr(conn, "transaction")):
             ctx = conn.transaction()
         else:
@@ -317,24 +353,10 @@ def _log_search(
         if ctx is not None:
             with ctx:
                 with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        INSERT INTO search_log (query, search_type, caller, top_k, filters, results,
-                                                format_version, original_result_count, removed_result_count)
-                        VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, 2, %s, 0)
-                        """,
-                        (query, search_type, caller_val, top_k, filters_json, results_json, len(results)),
-                    )
+                    cur.execute(sql_text, params)
         else:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO search_log (query, search_type, caller, top_k, filters, results,
-                                            format_version, original_result_count, removed_result_count)
-                    VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, 2, %s, 0)
-                    """,
-                    (query, search_type, caller_val, top_k, filters_json, results_json, len(results)),
-                )
+                cur.execute(sql_text, params)
     except Exception as exc:
         log.warning("Failed to write search log: %s", exc, exc_info=True)
 
@@ -342,9 +364,11 @@ def _log_search(
 def prune_search_log(conn: psycopg.Connection, retention_days: int) -> int:
     """Prune search_log entries older than *retention_days* (issue #445).
 
-    Runs as a periodic maintenance task out of the interactive search path.
+    Meant to run as a maintenance task out of the interactive search path.
     Uses search_log_created_at_idx index to avoid full table scans.
-    Returns number of pruned log rows.
+    ``read_log`` rows older than the same retention are pruned in the same
+    transaction (issue #475), so reads never outlive the searches they are
+    joined to.  Returns number of pruned search_log rows.
     """
     if retention_days <= 0:
         return 0
@@ -357,8 +381,32 @@ def prune_search_log(conn: psycopg.Connection, retention_days: int) -> int:
             (retention_days,),
         )
         deleted = cur.rowcount
+    _prune_read_log(conn, retention_days)
     conn.commit()
     return deleted
+
+
+def _prune_read_log(conn: psycopg.Connection, retention_days: int) -> int:
+    """Delete ``read_log`` rows older than *retention_days*; no commit.
+
+    An old database without the table counts as 0, the same as ``forget``.
+    Returns number of pruned read_log rows.
+    """
+    if retention_days <= 0:
+        return 0
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s)", ("read_log",))
+        row = cur.fetchone()
+        if row is None or row[0] is None:
+            return 0
+        cur.execute(
+            """
+            DELETE FROM read_log
+            WHERE created_at < NOW() - (%s * INTERVAL '1 day')
+            """,
+            (retention_days,),
+        )
+        return cur.rowcount
 
 
 SEARCH_LOG_LOCK_CLASS = 0x53484C47  # distinct namespace from sync locks
@@ -435,6 +483,10 @@ def keyword_search(
     sort_order: str = "desc",
     match_all: bool = False,
     caller: str | None = None,
+    protocol_version: str | None = None,
+    client_name: str | None = None,
+    client_version: str | None = None,
+    session_key: str | None = None,
 ) -> list[dict]:
     """Keyword search (Japanese tokenize). Strong for exact matches: function names, API names, error codes, config keys.
     Multi-token queries use OR matching by default (any token can match); tokens that match more/strongly rank higher.
@@ -490,6 +542,10 @@ def keyword_search(
         top_k=k,
         results=results_to_log,
         caller=caller,
+        protocol_version=protocol_version,
+        client_name=client_name,
+        client_version=client_version,
+        session_key=session_key,
     )
     return hits
 
@@ -504,6 +560,10 @@ def semantic_search(
     sort_by: str = "score",
     sort_order: str = "desc",
     caller: str | None = None,
+    protocol_version: str | None = None,
+    client_name: str | None = None,
+    client_version: str | None = None,
+    session_key: str | None = None,
 ) -> list[dict]:
     """Hybrid search. Fuses vector and keyword ranks via RRF.
     Same filtering as keyword_search."""
@@ -575,5 +635,9 @@ def semantic_search(
         top_k=k,
         results=results_to_log,
         caller=caller,
+        protocol_version=protocol_version,
+        client_name=client_name,
+        client_version=client_version,
+        session_key=session_key,
     )
     return hits

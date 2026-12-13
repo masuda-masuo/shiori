@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from mcp.server.mcpserver import Context
+
 from .. import search
 from ..pipeline import _conn, _get_embedder, settings
 from .common import (  # noqa: F401 — re-export for tests
@@ -10,6 +12,7 @@ from .common import (  # noqa: F401 — re-export for tests
     _resolve_repo,
     _resolve_repo_filter,
     _resolve_repos,
+    _session_log_context,
 )
 from .registry import mcp
 
@@ -32,6 +35,7 @@ def semantic_search(
     top_k: int | None = None,
     sort_by: str = "score",
     sort_order: str = "desc",
+    ctx: Context | None = None,
 ) -> list[dict[str, Any]]:
     """Semantic search (entry). Strong for paraphrasing, concept, cross-lingual queries.
     Hybrid with keyword search internally.
@@ -41,6 +45,7 @@ def semantic_search(
             labels filter is active.
     kind: 'issue' | 'pr' — further filter source_type='issue'/'pr_review' results
           by thread type. No effect on doc/code results."""
+    protocol_version, client_name, client_version, session_key = _session_log_context(ctx)
     with _conn() as conn:
         return search.semantic_search(
             settings, conn, _get_embedder(), query,
@@ -49,6 +54,10 @@ def semantic_search(
             sort_by,
             sort_order,
             caller="mcp",
+            protocol_version=protocol_version,
+            client_name=client_name,
+            client_version=client_version,
+            session_key=session_key,
         )
 
 
@@ -68,6 +77,7 @@ def keyword_search(
     sort_by: str = "score",
     sort_order: str = "desc",
     match_all: bool = False,
+    ctx: Context | None = None,
 ) -> list[dict[str, Any]]:
     """Keyword search (Japanese tokenize). Strong for exact matches: function names, API names, error codes, config keys.
     Multi-token queries use OR matching by default (any token can match); tokens that match more/strongly rank higher.
@@ -78,6 +88,7 @@ def keyword_search(
             labels filter is active.
     kind: 'issue' | 'pr' — further filter source_type='issue'/'pr_review' results
           by thread type. No effect on doc/code results."""
+    protocol_version, client_name, client_version, session_key = _session_log_context(ctx)
     with _conn() as conn:
         return search.keyword_search(
             settings, conn, query,
@@ -87,4 +98,8 @@ def keyword_search(
             sort_order,
             match_all=match_all,
             caller="mcp",
+            protocol_version=protocol_version,
+            client_name=client_name,
+            client_version=client_version,
+            session_key=session_key,
         )
