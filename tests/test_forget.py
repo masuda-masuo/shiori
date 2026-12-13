@@ -70,6 +70,7 @@ class TestRepoScopedTablesCoversSchema:
             "chunks",
             "doc_files",
             "issue_items",
+            "read_log",
             "repo_index_state",
             "sync_state",
             "sync_runs",
@@ -77,7 +78,12 @@ class TestRepoScopedTablesCoversSchema:
         }
 
     def test_no_repo_scoped_table_is_missing(self):
-        assert self._tables_with_repo_column() == set(REPO_SCOPED_TABLES)
+        # read_log is keyed by repo but is a log, not rebuild-truncated
+        # (issue #475): truncate_all_repos must keep it, so it is deliberately
+        # absent from REPO_SCOPED_TABLES.
+        assert self._tables_with_repo_column() == set(REPO_SCOPED_TABLES) | {
+            "read_log"
+        }
 
 
 # ── forget_repo ──
@@ -92,10 +98,14 @@ class TestForgetRepo:
         deletes = [
             _sql_of(c) for c in cursor.execute.call_args_list if "DELETE" in _sql_of(c)
         ]
-        assert len(deletes) == len(REPO_SCOPED_TABLES)
-        for table in REPO_SCOPED_TABLES:
-            assert f'DELETE FROM "{table}" WHERE repo = %s' in deletes  # noqa: S608 - assertion on SQL construction; table name comes from the REPO_SCOPED_TABLES constant
-        assert deleted == {**{t: 3 for t in REPO_SCOPED_TABLES}, "search_log_results": 0}
+        assert len(deletes) == len(REPO_SCOPED_TABLES) + 1
+        for table in (*REPO_SCOPED_TABLES, "read_log"):
+            assert f'DELETE FROM "{table}" WHERE repo = %s' in deletes  # noqa: S608 - assertion on SQL construction; table names come from REPO_SCOPED_TABLES and the read_log constant
+        assert deleted == {
+            **{t: 3 for t in REPO_SCOPED_TABLES},
+            "read_log": 3,
+            "search_log_results": 0,
+        }
 
     def test_scopes_the_delete_to_the_given_repo(self):
         """他の repo を巻き添えにしない（rebuild と違う点そのもの）。"""
@@ -113,7 +123,11 @@ class TestForgetRepo:
 
         deleted = forget_repo(conn, "owner/gone")
 
-        assert deleted == {**{t: 0 for t in REPO_SCOPED_TABLES}, "search_log_results": 0}
+        assert deleted == {
+            **{t: 0 for t in REPO_SCOPED_TABLES},
+            "read_log": 0,
+            "search_log_results": 0,
+        }
         assert not [c for c in cursor.execute.call_args_list if "DELETE" in _sql_of(c)]
 
 

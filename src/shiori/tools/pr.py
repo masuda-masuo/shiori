@@ -5,6 +5,7 @@ import os
 from typing import Any
 
 import httpx
+from mcp.server.mcpserver import Context
 
 from ..github_auth import build_token_provider
 from ..github_sync import (
@@ -17,7 +18,7 @@ from ..github_sync import (
     _is_bot,
 )
 from ..pipeline import settings
-from .common import _github_client, _resolve_repo
+from .common import _github_client, _record_reads, _resolve_repo
 from .registry import mcp
 
 
@@ -26,6 +27,7 @@ def pr_changes(
     number: int,
     repo: str | None = None,
     include_diff: bool = False,
+    ctx: Context | None = None,
 ) -> dict[str, Any]:
     """PR change file map computed from git clone.
     Data sources: live git fetch of PR head + base against the clone; no cache, no index.
@@ -104,6 +106,7 @@ def pr_changes(
             result["diff"] = diff_text
             if stat_text:
                 result["stats"] = stat_text
+        _record_reads(ctx, [("shiori_pr_changes", target, number, None)])
         return result
     finally:
         with contextlib.suppress(RuntimeError):
@@ -185,6 +188,7 @@ def pr_diff(
     number: int,
     path: str | None = None,
     repo: str | None = None,
+    ctx: Context | None = None,
 ) -> dict[str, Any]:
     """Return PR diff.
 
@@ -198,6 +202,7 @@ def pr_diff(
     """
     target = _resolve_repo(repo)
     diff_text, stat_text = _compute_pr_diff(number, target, base_sha=None, path=path)
+    _record_reads(ctx, [("shiori_pr_diff", target, number, path)])
     return {
         "repo": target,
         "number": number,
@@ -207,7 +212,11 @@ def pr_diff(
 
 
 @mcp.tool(name="shiori_pr_review_comments")
-def pr_review_comments(number: int, repo: str | None = None) -> dict[str, Any]:
+def pr_review_comments(
+    number: int,
+    repo: str | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
     """Return PR review comments.
 
     Data sources: GitHub API (live, PR review comments endpoint); no clone, no index.
@@ -241,6 +250,7 @@ def pr_review_comments(number: int, repo: str | None = None) -> dict[str, Any]:
             "created_at": r.get("created_at"),
         })
 
+    _record_reads(ctx, [("shiori_pr_review_comments", target, number, None)])
     return {
         "repo": target,
         "number": number,

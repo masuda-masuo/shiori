@@ -165,6 +165,24 @@ def forget_repo(conn: psycopg.Connection, repo: str) -> dict[str, int]:
                 (repo,),
             )
             deleted[table] = cur.rowcount
+        # Reads are a log like search_log: repo-scoped and purged by forget,
+        # but kept by rebuild -- which is why read_log is not in
+        # REPO_SCOPED_TABLES (truncate_all_repos iterates that list). An old
+        # database may not have the table yet; that simply counts as 0.
+        cur.execute("SELECT to_regclass(%s)", ("read_log",))
+        read_log_row = cur.fetchone()
+        if read_log_row is None:
+            raise RuntimeError("read log table lookup returned no row")
+        if read_log_row[0] is None:
+            deleted["read_log"] = 0
+        else:
+            cur.execute(
+                sql.SQL("DELETE FROM {} WHERE repo = %s").format(
+                    sql.Identifier("read_log")
+                ),
+                (repo,),
+            )
+            deleted["read_log"] = cur.rowcount
     deleted["search_log_results"] = int(log_removed or 0)
     return deleted
 
@@ -305,9 +323,30 @@ CREATE TABLE IF NOT EXISTS search_log (
     format_version INTEGER,
     original_result_count INTEGER,
     removed_result_count INTEGER,
+    protocol_version TEXT,
+    session_key TEXT,
+    client_name TEXT,
+    client_version TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS search_log_created_at_idx ON search_log (created_at);
+
+-- Item reads (issue #475): which served item a client opened next. A log like
+-- search_log -- no item content is stored. forget purges it per repo; rebuild
+-- keeps it, so it is deliberately NOT in REPO_SCOPED_TABLES.
+CREATE TABLE IF NOT EXISTS read_log (
+    id BIGSERIAL PRIMARY KEY,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    tool TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    issue_no INTEGER,
+    path TEXT,
+    protocol_version TEXT,
+    client_name TEXT,
+    client_version TEXT,
+    session_key TEXT
+);
+CREATE INDEX IF NOT EXISTS read_log_created_at_idx ON read_log (created_at);
 """
 
 # Heavy index names (constants for DROP/CREATE via bulk path. Issue #72)
@@ -644,6 +683,19 @@ def _migrate_search_log_snapshot_columns(conn: psycopg.Connection) -> None:
                 )
 
 
+def _migrate_search_log_client_columns(conn: psycopg.Connection) -> None:
+    """Add nullable MCP client-session metadata, leaving existing rows NULL."""
+    existing = _existing_columns(conn, "search_log")
+    with conn.cursor() as cur:
+        for name in ("protocol_version", "client_name", "client_version", "session_key"):
+            if name not in existing:
+                cur.execute(
+                    sql.SQL("ALTER TABLE search_log ADD COLUMN {} {}").format(
+                        sql.Identifier(name), sql.SQL("TEXT")
+                    )
+                )
+
+
 def migrate_light(conn: psycopg.Connection, settings: Settings) -> None:
     """Create tables, constraints, and btree indexes only. Skip HNSW/pgroonga (issue #72).
 
@@ -669,6 +721,7 @@ def migrate_light(conn: psycopg.Connection, settings: Settings) -> None:
 
     _run_alter_statements(conn)
     _migrate_search_log_snapshot_columns(conn)
+    _migrate_search_log_client_columns(conn)
     conn.commit()
 
     with conn.cursor() as cur:

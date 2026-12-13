@@ -4,16 +4,148 @@ import contextlib
 import logging
 import subprocess
 import threading
+import uuid
+import weakref
 from typing import Any, Iterator
 
 import httpx
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
+from .. import read_log as read_log_module
 from ..api_utils import _GitHubAuth
 from ..github_auth import build_token_provider
 from ..pipeline import settings
 
 log = logging.getLogger(__name__)
+
+#: Server-minted search-session keys, keyed by the object that identifies one
+#: MCP connection.  A WeakKeyDictionary lets an entry die with its connection
+#: instead of being held forever by this module.
+_session_keys: "weakref.WeakKeyDictionary[Any, str]" = weakref.WeakKeyDictionary()
+_session_keys_lock = threading.Lock()
+
+
+def _session_anchor(session: Any) -> Any:
+    """The object that identifies one MCP client session across requests.
+
+    mcp 2.x builds a fresh ``ServerSession`` per inbound request.  On handshake
+    transports (stateful streamable HTTP, stdio) the ``Connection`` underneath
+    it persists for the whole client session, so that is what we key on.  On
+    the 2026-07-28 (envelope) protocol there is no server-side session at all
+    -- ``runner.py`` builds a ``Connection.from_envelope`` per request -- so
+    that era never mints a key in the first place (see
+    ``_session_log_context``).
+    """
+    connection = getattr(session, "_connection", None)
+    return connection if connection is not None else session
+
+
+def _mcp_session_key(session: Any) -> str | None:
+    """Mint (once) and reuse the search-session key for *session*.
+
+    The server mints the key -- it is never derived from a request header.
+    Callers must only use this for handshake-era requests: an anchor that is
+    rebuilt per request would silently produce a fresh key every call.
+    """
+    anchor = _session_anchor(session)
+    with _session_keys_lock:
+        key = _session_keys.get(anchor)
+        if key is None:
+            key = uuid.uuid4().hex
+            try:
+                _session_keys[anchor] = key
+            except TypeError:
+                # Not weak-referenceable: return the key without leaking a
+                # strong reference.  Degrades to per-call keys, never fails.
+                pass
+        return key
+
+
+def _mcp_client_info(session: Any) -> tuple[str | None, str | None]:
+    """The client's declared name/version, or (None, None).
+
+    ``ServerSession.client_params`` reads ``Connection.client_params``, which
+    the SDK populates from ``initialize`` in the handshake era and synthesizes
+    from the request envelope in the 2026-07-28 era.
+    """
+    params = getattr(session, "client_params", None)
+    info = getattr(params, "client_info", None)
+    if info is None:
+        return None, None
+    return getattr(info, "name", None), getattr(info, "version", None)
+
+
+def _protocol_version(ctx: Any, session: Any) -> str | None:
+    """The protocol version this request runs under, as the SDK knows it."""
+    try:
+        version = ctx.protocol_version
+    except Exception:  # noqa: BLE001 - a search must never fail on metadata
+        version = None
+    if version:
+        return version
+    try:
+        return getattr(session, "protocol_version", None)
+    except Exception:  # noqa: BLE001 - a search must never fail on metadata
+        return None
+
+
+def _session_log_context(
+    ctx: Any | None,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """(protocol_version, client_name, client_version, session_key) for one call.
+
+    Never raises: a search must not fail because its session metadata could
+    not be read.  ``ctx`` is None when a tool function is called directly
+    (CLI, tests), in which case all four are None.  An envelope-era request
+    (protocol version in ``MODERN_PROTOCOL_VERSIONS``) has no server-side
+    session, so its key is always None; only handshake-era requests mint one.
+    """
+    if ctx is None:
+        return None, None, None, None
+    try:
+        session = ctx.session
+    except Exception:  # noqa: BLE001 - session metadata must never fail a search
+        return None, None, None, None
+    protocol_version = _protocol_version(ctx, session)
+    try:
+        client_name, client_version = _mcp_client_info(session)
+    except Exception:  # noqa: BLE001 - session metadata must never fail a search
+        client_name, client_version = None, None
+    session_key = None
+    if protocol_version and protocol_version not in MODERN_PROTOCOL_VERSIONS:
+        try:
+            session_key = _mcp_session_key(session)
+        except Exception:  # noqa: BLE001 - session metadata must never fail a search
+            session_key = None
+    return protocol_version, client_name, client_version, session_key
+
+
+def _record_reads(
+    ctx: Any | None,
+    records: list[tuple[str, str, int | None, str | None]],
+) -> None:
+    """Log successfully completed item reads to ``read_log`` (issue #475).
+
+    ``records`` is one ``(tool, repo, issue_no, path)`` per item actually
+    read.  The four client fields come from the same ``_session_log_context``
+    slice A uses for searches.  Best-effort: even a writer that raises is
+    logged and dropped, so logging can never change what the tool returns.
+    """
+    try:
+        protocol_version, client_name, client_version, session_key = (
+            _session_log_context(ctx)
+        )
+        read_log_module.log_reads(
+            records,
+            protocol_version=protocol_version,
+            client_name=client_name,
+            client_version=client_version,
+            session_key=session_key,
+        )
+    except Exception as exc:  # logging must never fail a read
+        log.warning("Failed to write read log: %s", exc, exc_info=True)
+
 
 # Cached token provider (built once, reused across _github_client calls)
 _token_provider: Any | None = None
