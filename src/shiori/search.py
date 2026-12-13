@@ -364,9 +364,11 @@ def _log_search(
 def prune_search_log(conn: psycopg.Connection, retention_days: int) -> int:
     """Prune search_log entries older than *retention_days* (issue #445).
 
-    Runs as a periodic maintenance task out of the interactive search path.
+    Meant to run as a maintenance task out of the interactive search path.
     Uses search_log_created_at_idx index to avoid full table scans.
-    Returns number of pruned log rows.
+    ``read_log`` rows older than the same retention are pruned in the same
+    transaction (issue #475), so reads never outlive the searches they are
+    joined to.  Returns number of pruned search_log rows.
     """
     if retention_days <= 0:
         return 0
@@ -379,8 +381,32 @@ def prune_search_log(conn: psycopg.Connection, retention_days: int) -> int:
             (retention_days,),
         )
         deleted = cur.rowcount
+    _prune_read_log(conn, retention_days)
     conn.commit()
     return deleted
+
+
+def _prune_read_log(conn: psycopg.Connection, retention_days: int) -> int:
+    """Delete ``read_log`` rows older than *retention_days*; no commit.
+
+    An old database without the table counts as 0, the same as ``forget``.
+    Returns number of pruned read_log rows.
+    """
+    if retention_days <= 0:
+        return 0
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s)", ("read_log",))
+        row = cur.fetchone()
+        if row is None or row[0] is None:
+            return 0
+        cur.execute(
+            """
+            DELETE FROM read_log
+            WHERE created_at < NOW() - (%s * INTERVAL '1 day')
+            """,
+            (retention_days,),
+        )
+        return cur.rowcount
 
 
 SEARCH_LOG_LOCK_CLASS = 0x53484C47  # distinct namespace from sync locks

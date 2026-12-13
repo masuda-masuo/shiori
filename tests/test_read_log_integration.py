@@ -20,6 +20,7 @@ from psycopg.types.json import Jsonb
 from shiori.config import Settings
 from shiori.read_log import log_reads
 from shiori.schema import forget_repo, migrate_light, truncate_all_repos
+from shiori.search import prune_search_log
 
 _QUERY_FILE = (
     Path(__file__).resolve().parents[1] / "docs" / "queries" / "read_after_search.sql"
@@ -220,6 +221,26 @@ def test_rebuild_truncate_keeps_read_log(db):
     assert db.execute("SELECT count(*) FROM chunks").fetchone()[0] == 0
     assert db.execute("SELECT count(*) FROM read_log").fetchone()[0] == 1
 
+
+
+def test_retention_prunes_old_read_rows_and_keeps_recent_ones(db):
+    _insert_read(db, "owner/repo", issue_no=1, minutes_ago=31 * 24 * 60)
+    _insert_read(db, "owner/repo", issue_no=2, minutes_ago=29 * 24 * 60)
+    db.commit()
+
+    prune_search_log(db, retention_days=30)
+
+    remaining = [row[0] for row in db.execute("SELECT issue_no FROM read_log").fetchall()]
+    assert remaining == [2]
+
+
+def test_retention_zero_keeps_every_read_row(db):
+    _insert_read(db, "owner/repo", issue_no=1, minutes_ago=365 * 24 * 60)
+    db.commit()
+
+    assert prune_search_log(db, retention_days=0) == 0
+
+    assert db.execute("SELECT count(*) FROM read_log").fetchone()[0] == 1
 
 # ── the documented query ────────────────────────────────────────────────────
 

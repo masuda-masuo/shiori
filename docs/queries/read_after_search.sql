@@ -7,7 +7,9 @@
 --   * s.created_at <= r.created_at <= s.created_at + the read window below;
 --   * r.repo equals the repo of a result element in s.results, and that
 --     element is the item that was read: compare issue_no when the read has
---     one, otherwise compare path;
+--     one, otherwise compare path. A PR-file read (shiori_read_pr_file, or
+--     shiori_pr_diff with a path) records both and is matched at PR level by
+--     issue_no, on purpose: search results carry the PR, not the PR head file;
 --   * the session_key values agree when both are non-NULL (this only narrows
 --     the match; it is never required, because the envelope era has none).
 --

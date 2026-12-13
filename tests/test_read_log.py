@@ -579,3 +579,86 @@ def test_truncate_and_reindex_issue_no_sql_naming_read_log():
     assert not [sql for sql in executed if "read_log" in sql], (
         "rebuild/reindex must keep read_log (it is a log like search_log)"
     )
+
+
+# -- retention (review on #476) ---------------------------------------------
+
+
+class _PruneCursor:
+    """Records SQL; ``to_regclass`` answers whether read_log exists."""
+
+    def __init__(self, read_log_exists: bool):
+        self.read_log_exists = read_log_exists
+        self.executed: list[tuple[str, Any]] = []
+        self.rowcount = 0
+        self._last = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=None):
+        self._last = str(sql)
+        self.executed.append((self._last, params))
+        if "DELETE FROM search_log" in self._last:
+            self.rowcount = 4
+        elif "DELETE FROM read_log" in self._last:
+            self.rowcount = 2
+
+    def fetchone(self):
+        if "to_regclass" in self._last:
+            return ("read_log" if self.read_log_exists else None,)
+        return None
+
+
+class _PruneConn:
+    def __init__(self, cursor: _PruneCursor):
+        self._cursor = cursor
+        self.commits = 0
+
+    def cursor(self):
+        return self._cursor
+
+    def commit(self):
+        self.commits += 1
+
+
+def _deletes(cursor: _PruneCursor, table: str) -> list[tuple[str, Any]]:
+    return [(s, p) for s, p in cursor.executed if f"DELETE FROM {table}" in s]  # noqa: S608 - assertion on recorded SQL; table is a test literal
+
+
+def test_prune_search_log_also_prunes_read_log_with_the_same_retention():
+    from shiori.search import prune_search_log
+
+    cursor = _PruneCursor(read_log_exists=True)
+    conn = _PruneConn(cursor)
+
+    deleted = prune_search_log(cast(Any, conn), retention_days=30)
+
+    assert deleted == 4  # still the search_log count
+    [(read_sql, read_params)] = _deletes(cursor, "read_log")
+    assert "created_at < NOW() -" in read_sql
+    assert read_params == (30,)
+    assert conn.commits == 1
+
+
+def test_prune_skips_read_log_on_a_database_without_the_table():
+    from shiori.search import prune_search_log
+
+    cursor = _PruneCursor(read_log_exists=False)
+
+    deleted = prune_search_log(cast(Any, _PruneConn(cursor)), retention_days=30)
+
+    assert deleted == 4
+    assert _deletes(cursor, "read_log") == []
+
+
+def test_prune_with_zero_retention_deletes_nothing():
+    from shiori.search import prune_search_log
+
+    cursor = _PruneCursor(read_log_exists=True)
+
+    assert prune_search_log(cast(Any, _PruneConn(cursor)), retention_days=0) == 0
+    assert cursor.executed == []
